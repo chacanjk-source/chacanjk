@@ -1,0 +1,251 @@
+/**
+ * =========================================================================
+ * 📚 독서 마라톤 확인 웹앱 - 백엔드 스크립트 (Code.gs)
+ * =========================================================================
+ * 작성일: 2026. 06. 07
+ * 역할: 웹 UI 서빙, 안전한 원본 데이터 적재, 동명이인 방지 개인별 실시간 집계 및 랭킹 산출
+ */
+
+// 1. 웹 브라우저에서 최초 접속(GET 요청) 시 HTML 페이지를 렌더링하는 함수
+function doGet() {
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('📚 신나는 독서 마라톤 대회')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+// 2. 학생의 누적 독서량 기준 및 코스 정보를 관리하는 상수 객체
+const COURSE_MILESTONES = [
+  { name: "월계관 코스", min: 21098, emoji: "👑", next: null },
+  { name: "호랑이 코스", min: 15823, emoji: "🐯", next: 21098 },
+  { name: "사자 코스", min: 10549, emoji: "🦁", next: 15823 },
+  { name: "타조 코스", min: 7500, emoji: "🦤", next: 10549 },
+  { name: "토끼 코스", min: 5000, emoji: "🐰", next: 7500 },
+  { name: "악어 코스", min: 2500, emoji: "🐊", next: 5000 },
+  { name: "거북이 코스", min: 1500, emoji: "🐢", next: 2500 },
+  { name: "도전 준비 중", min: 0, emoji: "🌱", next: 1500 }
+];
+
+// 3. 누적 페이지를 기반으로 현재 달성 코스 정보를 조회하는 헬퍼 함수
+function getCourseDetails(pages) {
+  for (let i = 0; i < COURSE_MILESTONES.length; i++) {
+    const course = COURSE_MILESTONES[i];
+    if (pages >= course.min) {
+      return {
+        name: course.name,
+        emoji: course.emoji,
+        currentPages: pages,
+        nextMilestone: course.next,
+        remainingPages: course.next ? (course.next - pages) : 0,
+        percent: course.next ? Math.min(100, Math.round((pages / course.next) * 100)) : 100
+      };
+    }
+  }
+  // 예외 처리용 디폴트값
+  return { name: "도전 준비 중", emoji: "🌱", currentPages: pages, nextMilestone: 1500, remainingPages: 1500, percent: 0 };
+}
+
+// 4. 학생이 입력한 오늘의 독서량을 스프레드시트의 raw_data 시트에 안전하게 추가하는 함수
+function appendData(formData) {
+  try {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
+    if (!sheet) {
+      throw new Error("'raw_data' 시트를 찾을 수 없습니다. 시트 이름을 확인해 주세요.");
+    }
+
+    // 입력값 정합성 검증 및 타입 변환
+    const grade = parseInt(formData.grade, 10);
+    const classNum = parseInt(formData.classNum, 10);
+    const studentNum = parseInt(formData.studentNum, 10);
+    const name = formData.name.trim();
+    const pages = parseInt(formData.pages, 10);
+
+    if (isNaN(grade) || isNaN(classNum) || isNaN(studentNum) || !name || isNaN(pages) || pages <= 0) {
+      throw new Error("올바르지 않은 입력 항목이 있습니다. 학년, 반, 번호, 쪽수를 올바르게 기입해 주세요.");
+    }
+
+    // 고유 식별 키 생성 (동명이인 방지용)
+    const studentKey = `${grade}-${classNum}-${studentNum}-${name}`;
+    const timestamp = new Date();
+
+    // 스프레드시트에 행 추가
+    sheet.appendRow([timestamp, grade, classNum, studentNum, name, pages, studentKey]);
+
+    // 입력 반영된 후의 실시간 새로운 누적 통계를 구해서 반환합니다.
+    const studentStatus = getAggregateData(studentKey);
+    return { success: true, message: "독서 기록이 성공적으로 추가되었습니다!", data: studentStatus };
+
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+}
+
+// 5. 단일 학생의 고유 키를 기반으로 실시간 누적 쪽수를 계산하여 상태를 반환하는 함수
+function getAggregateData(targetKey) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
+  if (!sheet) return null;
+
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return null; // 헤더만 존재할 경우
+
+  let totalPages = 0;
+  let grade = 0, classNum = 0, studentNum = 0, name = "";
+
+  // 2번째 행(index 1)부터 돌면서 해당 학생 고유키 일치 시 쪽수 합산
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const key = row[6]; // G열 (index 6)
+    if (key === targetKey) {
+      grade = row[1];
+      classNum = row[2];
+      studentNum = row[3];
+      name = row[4];
+      totalPages += parseInt(row[5] || 0, 10);
+    }
+  }
+
+  if (totalPages === 0) return null;
+
+  const courseInfo = getCourseDetails(totalPages);
+  return {
+    key: targetKey,
+    grade: grade,
+    classNum: classNum,
+    studentNum: studentNum,
+    name: name,
+    totalPages: totalPages,
+    courseName: courseInfo.name,
+    emoji: courseInfo.emoji,
+    nextMilestone: courseInfo.nextMilestone,
+    remainingPages: courseInfo.remainingPages,
+    percent: courseInfo.percent
+  };
+}
+
+// 6. 이름 또는 고유키 매칭을 통한 실시간 조회 함수 (동명이인 발견 시 리스트 반환)
+function searchStudentStatus(searchName) {
+  try {
+    const query = searchName.trim();
+    if (!query) {
+      throw new Error("검색할 이름을 입력해 주세요.");
+    }
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
+    if (!sheet) {
+      throw new Error("'raw_data' 시트가 없습니다.");
+    }
+
+    const data = sheet.getDataRange().getValues();
+    if (data.length <= 1) {
+      return { success: true, results: [] }; // 데이터가 전혀 없음
+    }
+
+    // 1단계: 고유 키별로 쪽수를 먼저 모두 모아 그룹화합니다.
+    const studentAggregates = {};
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      const key = row[6]; // G열 고유키
+      const pages = parseInt(row[5] || 0, 10);
+      
+      if (!studentAggregates[key]) {
+        studentAggregates[key] = {
+          grade: row[1],
+          classNum: row[2],
+          studentNum: row[3],
+          name: row[4],
+          totalPages: 0
+        };
+      }
+      studentAggregates[key].totalPages += pages;
+    }
+
+    // 2단계: 그룹화된 결과 중 검색어가 학생의 이름에 포함되어 있는지 확인하여 매칭
+    const results = [];
+    for (const key in studentAggregates) {
+      const student = studentAggregates[key];
+      // 검색어가 이름에 포함되는 경우 (성 부분검색 허용)
+      if (student.name.indexOf(query) !== -1) {
+        const courseInfo = getCourseDetails(student.totalPages);
+        results.push({
+          key: key,
+          grade: student.grade,
+          classNum: student.classNum,
+          studentNum: student.studentNum,
+          name: student.name,
+          totalPages: student.totalPages,
+          courseName: courseInfo.name,
+          emoji: courseInfo.emoji,
+          nextMilestone: courseInfo.nextMilestone,
+          remainingPages: courseInfo.remainingPages,
+          percent: courseInfo.percent
+        });
+      }
+    }
+
+    // 학년, 반, 번호 순으로 정렬하여 반환
+    results.sort((a, b) => {
+      if (a.grade !== b.grade) return a.grade - b.grade;
+      if (a.classNum !== b.classNum) return a.classNum - b.classNum;
+      return a.studentNum - b.studentNum;
+    });
+
+    return { success: true, results: results };
+
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+}
+
+// 7. 실시간 전교 누적 TOP 10 랭킹 정보 조회 함수
+function getLeaderboard() {
+  try {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
+    if (!sheet) return [];
+
+    const data = sheet.getDataRange().getValues();
+    if (data.length <= 1) return [];
+
+    const aggregates = {};
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      const key = row[6];
+      const pages = parseInt(row[5] || 0, 10);
+
+      if (!aggregates[key]) {
+        aggregates[key] = {
+          grade: row[1],
+          classNum: row[2],
+          studentNum: row[3],
+          name: row[4],
+          totalPages: 0
+        };
+      }
+      aggregates[key].totalPages += pages;
+    }
+
+    const rankList = Object.keys(aggregates).map(key => {
+      const item = aggregates[key];
+      const courseInfo = getCourseDetails(item.totalPages);
+      return {
+        grade: item.grade,
+        classNum: item.classNum,
+        studentNum: item.studentNum,
+        name: item.name,
+        totalPages: item.totalPages,
+        courseName: courseInfo.name,
+        emoji: courseInfo.emoji
+      };
+    });
+
+    // 누적 합산 쪽수가 많은 순서대로 내림차순 정렬
+    rankList.sort((a, b) => b.totalPages - a.totalPages);
+
+    // 상위 10명 반환
+    return rankList.slice(0, 10);
+
+  } catch (error) {
+    Logger.log("랭킹 불러오기 실패: " + error.toString());
+    return [];
+  }
+}
